@@ -1,0 +1,347 @@
+// ============================================================
+// Hybrid FSP + Laser Heating - Moving SQUARE Rotating Pin
+// Material : Aluminium 7075-T6  (Aerospace Grade)
+// FreeFEM++ - Adaptive Mesh Animation
+// All units SI :  metres, Watts, Kelvin, seconds
+// ============================================================
+//
+// Material: Al 7075-T6
+//   Density            rho    = 2810  kg/m^3
+//   Thermal conduct.   kc     = 130   W/(m.K)   [temp-averaged 25-500 C]
+//   Specific heat      cp     = 960   J/(kg.K)  [temp-averaged]
+//   Solidus temp       Tsol   = 750   K  (477 C)
+//   Liquidus temp      Tliq   = 908   K  (635 C)
+//   FSP target zone    Tpeak  = 723   K  (450 C)  ~0.9 * Tsol
+//   Ambient            Tamb   = 298   K  (25  C)
+//   Thermal expansion  alphaT = 23.6e-6  1/K
+//
+// Geometry (real FSP plate dimensions):
+//   Plate   200 mm x 80 mm  (typical aerospace coupon)
+//   Pin     4 mm half-side square  (8x8 mm footprint)
+//   Depth   modelled as 2-D (plane view from above)
+//
+// FSP process parameters (typical aerospace Al FSP):
+//   Travel speed   v     = 100  mm/min  = 1.667e-3 m/s
+//   Rotation speed omega = 1000 rpm
+//   Axial force    Fz    ~ 10 kN (not modelled here)
+//
+// Laser parameters (diode laser pre-heat, leading the pin):
+//   Peak power density  Q0      = 4.5e9  W/m^3
+//   Beam sigma          sig     = 3.0e-3 m  (3 mm)
+//   Lead distance       loffset = 12e-3  m  (12 mm ahead of pin)
+//
+// Frictional BC (angle-dependent Coulomb model):
+//   T_pin = Tamb + (Tpeak-Tamb)*(1 + alphaRot*cos(theta - phi))
+//   alphaRot = 0.35  (35% asymmetry, leading half hotter)
+//
+// Steady-state PDE:
+//   -div(kc * grad(T)) = Qlaser    in Omega \ Pin
+//   T = T_pin(theta)               on Pin boundary (label 5)
+//   T = Tamb                       on plate edges  (labels 1-4)
+//
+// ============================================================
+
+load "iovtk"
+
+string outdir = "D:\\freefem++\\fsp_Al7075\\";
+system("mkdir \"D:\\freefem++\\fsp_Al7075\"");
+
+// ============================================================
+// MATERIAL PROPERTIES - Al 7075-T6
+// ============================================================
+real kc      = 130.0;       // W/(m.K)   thermal conductivity
+real rho     = 2810.0;      // kg/m^3    density
+real cp      = 960.0;       // J/(kg.K)  specific heat
+real alphaT  = 23.6e-6;     // 1/K       thermal expansion coeff
+real Tsol    = 750.0;       // K         solidus  (477 C)
+real Tliq    = 908.0;       // K         liquidus (635 C)
+real Tmelt   = 0.9 * Tsol;  // K  = 675 K  FSP target (must stay below solidus)
+
+// ============================================================
+// PROCESS TEMPERATURES
+// ============================================================
+real Tpeak   = 723.0;       // K  pin surface  (450 C = 0.96*Tsol)
+real Tamb    = 298.0;       // K  ambient      (25  C)
+real alphaRot = 0.35;       // asymmetry: leading edge 35% hotter
+
+// ============================================================
+// GEOMETRY  (all metres)
+// ============================================================
+real Lx     = 0.200;        // m   plate length  200 mm
+real Ly     = 0.080;        // m   plate width    80 mm
+real R      = 0.004;        // m   pin half-side   4 mm  (8x8 mm pin)
+real margin = 0.015;        // m   start/end margin 15 mm
+
+// ============================================================
+// LASER PARAMETERS  (diode laser pre-heat)
+// ============================================================
+real Q0      = 4.5e9;       // W/m^3  peak volumetric power density
+real sig     = 3.0e-3;      // m      Gaussian beam sigma  (3 mm)
+real loffset = 12.0e-3;     // m      laser leads pin by 12 mm
+
+// ============================================================
+// FSP PROCESS PARAMETERS
+// ============================================================
+real vtravel = 1.667e-3;    // m/s   travel speed  (100 mm/min)
+real omega   = 1000.0;      // rpm   rotation speed
+real omegaRad = omega * 2. * pi / 60.;  // rad/s = 104.7 rad/s
+
+// ============================================================
+// SIMULATION CONTROL
+// ============================================================
+int Nsteps = 60;            // animation frames
+int Nside  = 20;            // mesh points per pin side
+int Nadapt = 3;             // adaptive refinement iterations
+
+// Derived: total travel time and rotation per step
+real Ltravel = Lx - 2.*margin;               // m   usable traverse
+real dt      = Ltravel / (vtravel * Nsteps);  // s   time per step
+// phi increment per step (rad)
+real dphi    = omegaRad * dt;
+
+cout << "========================================="    << endl;
+cout << " FSP + Laser  -  Al 7075-T6  Aerospace"      << endl;
+cout << "-----------------------------------------"    << endl;
+cout << " Plate        : " << Lx*1000 << " x " << Ly*1000 << " mm" << endl;
+cout << " Pin half-side: " << R*1000  << " mm  (square)"           << endl;
+cout << " Travel speed : " << vtravel*1000*60 << " mm/min"         << endl;
+cout << " Rotation     : " << omega   << " rpm"                    << endl;
+cout << " Tpeak (pin)  : " << Tpeak   << " K  (" << Tpeak-273. << " C)" << endl;
+cout << " Tsol  (Al)   : " << Tsol    << " K  (" << Tsol-273.  << " C)" << endl;
+cout << " Tamb         : " << Tamb    << " K  (" << Tamb-273.  << " C)" << endl;
+cout << " Laser Q0     : " << Q0      << " W/m^3"                  << endl;
+cout << " Laser sig    : " << sig*1000 << " mm"                    << endl;
+cout << " Laser lead   : " << loffset*1000 << " mm"                << endl;
+cout << " dt per step  : " << dt      << " s"                      << endl;
+cout << " dphi/step    : " << dphi*180./pi << " deg"               << endl;
+cout << " Frames       : " << Nsteps                               << endl;
+cout << "========================================="    << endl;
+
+// ============================================================
+// PLATE BORDERS
+// ============================================================
+border Rect1(t=0, Lx)   { x=t;    y=0.;   label=1; }
+border Rect2(t=0, Ly)   { x=Lx;   y=t;    label=2; }
+border Rect3(t=0, Lx)   { x=Lx-t; y=Ly;   label=3; }
+border Rect4(t=0, Ly)   { x=0.;   y=Ly-t; label=4; }
+
+// ---- Initial mesh with circumscribed circle approximation ------
+real xc  = margin;
+real yc  = Ly / 2.;
+real phi = 0.;
+
+border PinInit(t=0, 2*pi) {
+    x = xc + R*sqrt(2.)*cos(t + pi/4.);
+    y = yc + R*sqrt(2.)*sin(t + pi/4.);
+    label = 5;
+}
+mesh Th = buildmesh(Rect1(120)+Rect2(50)+Rect3(120)+Rect4(50)+PinInit(-80));
+
+// ============================================================
+// PVD HEADER
+// ============================================================
+{
+    ofstream pvd(outdir + "fsp7075.pvd");
+    pvd << "<?xml version='1.0'?>"                    << endl;
+    pvd << "<VTKFile type='Collection' version='0.1'>" << endl;
+    pvd << "<Collection>"                              << endl;
+}
+
+// ============================================================
+// ANIMATION LOOP
+// ============================================================
+for (int step = 0; step < Nsteps; step++) {
+
+    // ----------------------------------------------------------
+    // 1. Update pin position and rotation angle
+    // ----------------------------------------------------------
+    xc  = margin + step * Ltravel / (Nsteps - 1);
+    yc  = Ly / 2.;
+    phi = step * dphi;           // true rotation angle (rad)
+
+    // Laser centre clamped inside plate
+    real xl = xc + loffset;
+    if (xl > Lx - margin) xl = Lx - margin;
+    real yl = yc;
+
+    // Physical time at this frame
+    real tphys = step * dt;
+
+    // ----------------------------------------------------------
+    // 2. Rotated square corners
+    //    rotation matrix applied to local corners (+/-R, +/-R)
+    // ----------------------------------------------------------
+    real cphi = cos(phi);
+    real sphi = sin(phi);
+
+    // Corner 0: local (-R, -R)
+    real x0 = xc + (-R)*cphi - (-R)*sphi;
+    real y0 = yc + (-R)*sphi + (-R)*cphi;
+    // Corner 1: local (+R, -R)
+    real x1 = xc + ( R)*cphi - (-R)*sphi;
+    real y1 = yc + ( R)*sphi + (-R)*cphi;
+    // Corner 2: local (+R, +R)
+    real x2 = xc + ( R)*cphi - ( R)*sphi;
+    real y2 = yc + ( R)*sphi + ( R)*cphi;
+    // Corner 3: local (-R, +R)
+    real x3 = xc + (-R)*cphi - ( R)*sphi;
+    real y3 = yc + (-R)*sphi + ( R)*cphi;
+
+    // ----------------------------------------------------------
+    // 3. Square pin borders (CW for hole = negative Nside)
+    // ----------------------------------------------------------
+    border SideA(t=0,1) { x=x0+t*(x1-x0); y=y0+t*(y1-y0); label=5; }
+    border SideB(t=0,1) { x=x1+t*(x2-x1); y=y1+t*(y2-y1); label=5; }
+    border SideC(t=0,1) { x=x2+t*(x3-x2); y=y2+t*(y3-y2); label=5; }
+    border SideD(t=0,1) { x=x3+t*(x0-x3); y=y3+t*(y0-y3); label=5; }
+
+    // ----------------------------------------------------------
+    // 4. Rebuild mesh
+    // ----------------------------------------------------------
+    Th = buildmesh(
+            Rect1(120) + Rect2(50) + Rect3(120) + Rect4(50)
+          + SideA(-Nside) + SideB(-Nside)
+          + SideC(-Nside) + SideD(-Nside)
+         );
+
+    // ----------------------------------------------------------
+    // 5. Adaptive thermal solve
+    // ----------------------------------------------------------
+    for (int iter = 0; iter < Nadapt; iter++) {
+
+        fespace Vhi(Th, P1);
+        Vhi ui, vi;
+        ui = Tamb;
+
+        // Frictional BC on pin:
+        //   T_pin = Tamb + (Tpeak-Tamb)*(1 + alphaRot*cos(theta-phi))
+        // Laser source term:
+        //   Qlaser / (rho*cp) has units K/s  ->  W/m^3 / (kg/m^3 * J/kg/K) = K/s
+        //   In steady PDE:  -div(kc*grad(T)) = Qlaser
+        //   so source enters as Qlaser [W/m^3] directly
+
+        solve Temperature(ui, vi, solver=UMFPACK) =
+              int2d(Th)(  kc * (dx(ui)*dx(vi) + dy(ui)*dy(vi))  )
+            - int2d(Th)(
+                  Q0
+                * exp( -( (x-xl)*(x-xl) + (y-yl)*(y-yl) )
+                        / (2.*sig*sig) )
+                * vi
+              )
+            + on(5,       ui = Tamb + (Tpeak-Tamb)
+                                    *(1. + alphaRot*cos(atan2(y-yc, x-xc) - phi)))
+            + on(1,2,3,4, ui = Tamb)
+            ;
+
+        if (iter < Nadapt - 1) {
+            Th = adaptmesh(Th, ui,
+                           err  = 0.006,
+                           nbvx = 80000,
+                           hmax = Lx / 20.,
+                           hmin = R  / 25.);
+        }
+        else {
+            // --------------------------------------------------
+            // Final iter: derived physical fields
+            // --------------------------------------------------
+            fespace Vh(Th, P1);
+            fespace Ph(Th, P0);
+
+            Vh  T = ui;
+            Ph  meshSz, gradT, pinDist, lflux, rotAsym, heatIndex;
+
+            meshSz = hTriangle;
+            // Thermal gradient magnitude [K/m]
+            gradT  = sqrt(dx(T)*dx(T) + dy(T)*dy(T));
+
+            int nt = Th.nt;
+            for (int m = 0; m < nt; m++) {
+                real xe = (Th[m][0].x + Th[m][1].x + Th[m][2].x) / 3.;
+                real ye = (Th[m][0].y + Th[m][1].y + Th[m][2].y) / 3.;
+
+                // Radial distance from pin centre
+                real rk = sqrt((xe-xc)*(xe-xc) + (ye-yc)*(ye-yc));
+                pinDist[][m] = rk - R;
+
+                // Laser power density at element [W/m^3]
+                lflux[][m] = Q0
+                    * exp( -( (xe-xl)*(xe-xl) + (ye-yl)*(ye-yl) )
+                            / (2.*sig*sig) );
+
+                // Rotational asymmetry pattern
+                real thetae = atan2(ye - yc, xe - xc);
+                rotAsym[][m] = alphaRot * cos(thetae - phi);
+
+                // Heat index: normalised proximity to solidus
+                // heatIndex = (T - Tamb) / (Tsol - Tamb)
+                // = 1.0 means at solidus (danger zone for Al 7075)
+                // Evaluated at element centre via interpolation
+                real Te = T(xe, ye);
+                heatIndex[][m] = (Te - Tamb) / (Tsol - Tamb);
+            }
+
+            // Console: flag if any element exceeds solidus
+            real Tmax = T[].max;
+            string warn = "";
+            if (Tmax > Tsol) warn = "  *** ABOVE SOLIDUS - MELTING ***";
+            if (Tmax > Tmelt && Tmax <= Tsol) warn = "  [near solidus - OK]";
+
+            cout << "Step " << step+1 << "/" << Nsteps
+                 << "  xc=" << xc*1000   << "mm"
+                 << "  xl=" << xl*1000   << "mm"
+                 << "  phi=" << phi*180./pi << "deg"
+                 << "  Tmax=" << Tmax-273. << "C"
+                 << warn
+                 << "  nv=" << Th.nv << endl;
+
+            // Zero-padded frame number
+            string num;
+            if      (step <  10) num = "00" + step;
+            else if (step < 100) num = "0"  + step;
+            else                 num = ""   + step;
+
+            int[int] ord = [1, 1, 1, 1, 1, 1, 1];
+            savevtk(outdir + "frame" + num + ".vtu", Th,
+                    T, gradT, meshSz, pinDist, lflux, rotAsym, heatIndex,
+                    dataname = "Temperature_K GradT_Kpm MeshSize PinDist LaserFlux_Wpm3 RotAsym HeatIndex",
+                    order = ord);
+
+            {
+                ofstream pvd(outdir + "fsp7075.pvd", append);
+                pvd << "  <DataSet timestep='" << tphys
+                    << "' file='frame" << num << ".vtu'/>" << endl;
+            }
+        }
+    }
+}
+
+// ---- Close PVD -------------------------------------------------
+{
+    ofstream pvd(outdir + "fsp7075.pvd", append);
+    pvd << "</Collection>" << endl;
+    pvd << "</VTKFile>"    << endl;
+}
+
+cout << "========================================="   << endl;
+cout << " Done. Open fsp7075.pvd in ParaView"         << endl;
+cout << "========================================="   << endl;
+cout << " ParaView workflow:"                         << endl;
+cout << "  1. Temperature_K   -> absolute temp field (K)"           << endl;
+cout << "     - Isosurface at " << Tsol << " K = solidus boundary"  << endl;
+cout << "     - Isosurface at " << Tmelt << " K = FSP target zone"  << endl;
+cout << "  2. HeatIndex       -> 0=ambient  1=solidus  >1=melted"   << endl;
+cout << "     - Color map: blue(0) -> yellow(0.8) -> red(1.0+)"     << endl;
+cout << "  3. GradT_Kpm       -> thermal gradient [K/m]"            << endl;
+cout << "     - High gradient at pin corners = stress concentration" << endl;
+cout << "  4. LaserFlux_Wpm3  -> Gaussian beam footprint [W/m^3]"   << endl;
+cout << "  5. RotAsym         -> hot-spot rotation pattern"         << endl;
+cout << "  6. MeshSize        -> adaptive refinement at corners"    << endl;
+cout << "  7. PinDist         -> contour at 0 = pin boundary"       << endl;
+cout << "  8. Press Play      -> rotating square pin + laser travel" << endl;
+cout << "========================================="   << endl;
+cout << " Al 7075-T6 Reference temperatures:"        << endl;
+cout << "  Ambient  : " << Tamb-273.  << " C  (" << Tamb  << " K)" << endl;
+cout << "  FSP zone : " << Tpeak-273. << " C  (" << Tpeak << " K)" << endl;
+cout << "  Solidus  : " << Tsol-273.  << " C  (" << Tsol  << " K)" << endl;
+cout << "  Liquidus : " << Tliq-273.  << " C  (" << Tliq  << " K)" << endl;
+cout << "========================================="   << endl;
